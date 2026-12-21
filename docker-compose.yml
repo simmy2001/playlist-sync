@@ -18,10 +18,17 @@ services:
       # Navidrome（Subsonic API）
       NAVIDROME_URL: "http://host.docker.internal:4533"
       NAVIDROME_USER: "your-navidrome-user"
+      # 密码二选一：① 在 fnOS Docker → Compose → 编辑项目 → 环境变量里
+      # 把密码填到 NAVIDROME_PASS（推荐，不用敲终端）；② 保持为空，
+      # 改用 keys/navidrome_pass 文件。填了环境变量时优先用它。
+      NAVIDROME_PASS: ""
       NAVIDROME_PASS_FILE: "/keys/navidrome_pass"
       # 飞牛音乐（fnOS trim.music），fnOS 的 Web 地址（不带 /music 路径）
       FNOS_URL: "http://host.docker.internal:5666"
       FNOS_USER: "your-fnos-user"
+      # 同上：飞牛密码填 FNOS_PASS（界面环境变量）或 keys/fnos_pass 文件，
+      # 环境变量非空时优先。
+      FNOS_PASS: ""
       FNOS_PASS_FILE: "/keys/fnos_pass"
       # 可选：改用浏览器登录态的 music-token 文件，跳过密码登录
       # FNOS_TOKEN_FILE: "/keys/fnos_token"

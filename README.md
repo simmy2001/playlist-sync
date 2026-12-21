@@ -5,7 +5,7 @@ Navidrome 为准；飞牛里自建的歌单不会被接管，重名时镜像歌�
 后缀 ` (navidrome)`。
 
 零第三方依赖（Python 标准库），Docker 部署，配置全走环境变量，
-密码只从挂载的 keys 文件读取。
+密码可在 Compose 环境变量里填，或从挂载的 keys 文件读取（环境变量优先）。
 
 ## 架构
 
@@ -31,22 +31,27 @@ Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶
    例如 `/vol1/1000/docker/playlist-sync/`，保证 `docker-compose.yml`、
    `Dockerfile`、`sync.py` 在同一层。
 2. 在该目录下建 `keys/` 和 `data/` 两个文件夹。
-3. 写密码文件（在 fnOS 终端里执行，输入不回显，密码不经过聊天/网页）：
+3. 填密码（二选一，环境变量非空时优先用环境变量）：
 
-   ```bash
-   cd /vol1/1000/docker/playlist-sync
-   mkdir -p keys data
-   read -s -p "Navidrome 密码: " p; printf %s "$p" > keys/navidrome_pass; echo
-   read -s -p "飞牛账号密码: " p; printf %s "$p" > keys/fnos_pass; echo
-   chmod 600 keys/*
-   ```
+   - **界面填（推荐，不用敲终端）**：fnOS Docker → Compose → 新增项目，
+     路径选该目录；创建后点编辑项目 → 环境变量，把 Navidrome 密码填到
+     `NAVIDROME_PASS`、飞牛密码填到 `FNOS_PASS`，保存后启动。
+     密码只存在你自己的 fnOS 上，不要填进公开仓库的 compose。
+   - **文件填**：在 fnOS 终端（bash）里写密码文件，输入不回显：
+
+     ```bash
+     cd /vol1/1000/docker/playlist-sync
+     mkdir -p keys data
+     read -s -p "Navidrome pass: " p; printf %s "$p" > keys/navidrome_pass; echo
+     read -s -p "fnOS pass: " p; printf %s "$p" > keys/fnos_pass; echo
+     chmod 600 keys/*
+     ```
 
 4. 编辑 `docker-compose.yml`：填两个用户名。`NAVIDROME_URL` /
    `FNOS_URL` 默认用 `host.docker.internal` 指同机宿主机，不用填
    局域网 IP；Navidrome / fnOS 不在本机时再换成实际地址。
    `DRY_RUN` 先保持 `"1"`。
-5. fnOS Docker 界面 → Compose → 新增项目，路径选该目录，启动；
-   或终端执行 `docker compose up -d --build`。
+5. 启动项目（界面启动，或终端执行 `docker compose up -d --build`）。
 6. 看容器日志：dry-run 只报告每个歌单的匹配数和未匹配清单，
    不写飞牛音乐。确认匹配率没问题后，把 `DRY_RUN` 改成 `"0"` 重启容器，
    正式镜像。之后按 `INTERVAL`（默认 6 小时）自动同步。
@@ -57,10 +62,12 @@ Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶
 |---|---|---|
 | `NAVIDROME_URL` | Navidrome 地址 | 必填 |
 | `NAVIDROME_USER` | Navidrome 用户名 | 必填 |
-| `NAVIDROME_PASS_FILE` | Navidrome 密码文件路径 | `/keys/navidrome_pass` |
+| `NAVIDROME_PASS` | Navidrome 密码（界面环境变量填，非空优先） | 空 |
+| `NAVIDROME_PASS_FILE` | Navidrome 密码文件路径（环境变量为空时用） | `/keys/navidrome_pass` |
 | `FNOS_URL` | fnOS Web 地址（不带 `/music`） | 必填 |
 | `FNOS_USER` | 飞牛账号（歌单建在这个账号下） | 必填 |
-| `FNOS_PASS_FILE` | 飞牛密码文件路径 | `/keys/fnos_pass` |
+| `FNOS_PASS` | 飞牛密码（界面环境变量填，非空优先） | 空 |
+| `FNOS_PASS_FILE` | 飞牛密码文件路径（环境变量为空时用） | `/keys/fnos_pass` |
 | `FNOS_TOKEN_FILE` | 可选：music-token 文件，设置后跳过密码登录 | 空 |
 | `INTERVAL` | 同步间隔秒数，0 = 只跑一次 | `21600` |
 | `PLAYLISTS` | 只同步这些歌单（逗号分隔），空 = 全部 | 空 |

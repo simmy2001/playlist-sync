@@ -64,11 +64,15 @@ def env(name: str, default: str = "") -> str:
 
 
 def read_secret(file_env: str, plain_env: str = "") -> str:
-    """Password from file (preferred); plain env only as a fallback."""
+    """Password from plain env (preferred, e.g. filled in the fnOS Compose
+    UI); otherwise read the PASS_FILE file. Empty env falls back to file."""
+    plain = env(plain_env) if plain_env else ""
+    if plain:
+        return plain
     path = env(file_env)
-    if path:
+    if path and Path(path).is_file():
         return Path(path).read_text(encoding="utf-8").strip()
-    return env(plain_env) if plain_env else ""
+    return ""
 
 
 def http_json(method: str, url: str, headers: dict | None = None,
