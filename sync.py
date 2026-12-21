@@ -25,7 +25,7 @@ TODO(unverified on a real device): password-login authx constants and the
 exact playlist/detail track field vary between fnOS Music versions; the
 parser below accepts trackGUIDs/tracks/list/trackList, and authx constants
 can be overridden with FNOS_AUTHX_SALT / FNOS_AUTHX_API_KEY. Alternatively
-set FNOS_TOKEN_FILE to a file containing a music-token copied from a logged
+set FNOS_TOKEN (or FNOS_TOKEN_FILE) to a music-token copied from a logged
 in browser session, which skips password login entirely.
 """
 from __future__ import annotations
@@ -217,11 +217,17 @@ class FnMusic:
         return f"nonce={nonce}&timestamp={ts}&sign={sign}"
 
     def login(self, user: str, password: str) -> None:
-        token_file = env("FNOS_TOKEN_FILE")
-        if token_file:
-            self.token = Path(token_file).read_text(encoding="utf-8").strip()
-            log("fnOS: using music-token from FNOS_TOKEN_FILE")
+        token = env("FNOS_TOKEN")
+        if token:
+            self.token = token
+            log("fnOS: using music-token from FNOS_TOKEN")
             return
+        token_file = env("FNOS_TOKEN_FILE")
+        if token_file and Path(token_file).is_file():
+            self.token = Path(token_file).read_text(encoding="utf-8").strip()
+            if self.token:
+                log("fnOS: using music-token from FNOS_TOKEN_FILE")
+                return
         path = f"{self.api}/user/password-login"
         body = {"username": user, "password": password,
                 "deviceId": env("FNOS_DEVICE_ID") or uuid.uuid4().hex}
@@ -230,8 +236,11 @@ class FnMusic:
                          headers={"authx": self._authx(path, body_str)},
                          body=body)
         if resp.get("code") != 0:
-            raise RuntimeError(f"fnOS login rejected: code={resp.get('code')} "
-                               f"msg={resp.get('msg')}")
+            raise RuntimeError(
+                f"fnOS login rejected: code={resp.get('code')} "
+                f"msg={resp.get('msg')} -- check FNOS_USER/FNOS_PASS "
+                "(fnOS account, not Navidrome), or set FNOS_TOKEN to a "
+                "music-token copied from a logged-in browser session")
         data = resp.get("data") or {}
         self.token = data.get("token") or (data.get("user") or {}).get("token") or ""
         if not self.token:
