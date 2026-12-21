@@ -299,6 +299,24 @@ class FnMusic:
         return guid
 
     def playlist_track_guids(self, guid: str) -> list[str]:
+        # Real track list endpoint (qingjian-music measured):
+        # GET /track/playlist-detail/list?playlistGUID=&page=&size=
+        # /playlist/detail is metadata only on current trim.music.
+        guids: list[str] = []
+        page, size = 1, 200
+        while True:
+            data = self._get(
+                f"{self.api}/track/playlist-detail/list?playlistGUID="
+                + urllib.parse.quote(guid) + f"&page={page}&size={size}")
+            batch = data.get("list") or []
+            guids.extend((i.get("guid") or "") for i in batch
+                         if isinstance(i, dict))
+            if len(batch) < size:
+                break
+            page += 1
+        guids = [g for g in guids if g]
+        if guids:
+            return guids
         data = self._get(f"{self.api}/playlist/detail?guid="
                          + urllib.parse.quote(guid))
         guids = [g for g in (data.get("trackGUIDs") or []) if g]
@@ -324,6 +342,34 @@ class FnMusic:
 
 
 # ---------------------------------------------------------------- sync core
+def owned_for_account(state: dict, user: str,
+                      current_guids: set[str]) -> dict[str, str]:
+    """Mirror registry isolated per fnOS account.
+
+    Legacy state (pre-account-isolation) has a flat "playlists" dict with
+    no owner recorded. Adopt it for the current account only if every
+    recorded guid is visible to that account; otherwise park it under
+    "_unknown" so an account switch (e.g. admin -> s1m) rebuilds mirrors
+    instead of writing to another account's playlist guids.
+    """
+    accounts = state.setdefault("accounts", {})
+    legacy = state.pop("playlists", None)
+    if legacy:
+        owner = state.get("fnos_user") or ""
+        if not owner and set(legacy.values()) <= current_guids:
+            owner = user
+        accounts.setdefault(owner or "_unknown", {}).update(legacy)
+    state["fnos_user"] = user
+    return accounts.setdefault(user, {})
+
+
+def save_state(state_path: Path, state: dict, user: str,
+               owned: dict[str, str]) -> None:
+    state.setdefault("accounts", {})[user] = owned
+    state["fnos_user"] = user
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+
 def sync_once(dry_run: bool) -> int:
     data_dir = Path(env("DATA_DIR", "/data"))
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -331,12 +377,13 @@ def sync_once(dry_run: bool) -> int:
     state = {}
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
-    owned: dict[str, str] = state.get("playlists", {})  # nav name -> fn guid
-
+    fnos_user = env("FNOS_USER")
+    log(f"mode: {'DRY_RUN=1 (report only, NO writes to fnOS)' if dry_run else 'DRY_RUN=0 (writing to fnOS)'}"
+        f" fnos_user={fnos_user!r}")
     nav = Navidrome(env("NAVIDROME_URL"), env("NAVIDROME_USER"),
                     read_secret("NAVIDROME_PASS_FILE", "NAVIDROME_PASS"))
     fn = FnMusic(env("FNOS_URL"), env("FNOS_API_BASE", "/music/api/v1"))
-    fn.login(env("FNOS_USER"), read_secret("FNOS_PASS_FILE", "FNOS_PASS"))
+    fn.login(fnos_user, read_secret("FNOS_PASS_FILE", "FNOS_PASS"))
 
     wanted = [p.strip() for p in env("PLAYLISTS").split(",") if p.strip()]
     nav_playlists = nav.playlists()
@@ -350,7 +397,12 @@ def sync_once(dry_run: bool) -> int:
         raise RuntimeError("fnOS library returned 0 tracks; aborting before "
                            "any write (library not scanned / wrong account?)")
     index = FnIndex(tracks)
-    fn_by_name = {p.get("name"): p.get("guid") for p in fn.playlists()}
+    fn_playlists = fn.playlists()
+    fn_by_name = {p.get("name"): p.get("guid") for p in fn_playlists}
+    log(f"fnOS playlists visible to {fnos_user!r}: {len(fn_playlists)}"
+        f" {sorted(n for n in fn_by_name if n)}")
+    owned = owned_for_account(state, fnos_user,
+                              {g for g in fn_by_name.values() if g})
     suffix = env("NAME_SUFFIX", " (navidrome)")
     mirror_order = env("MIRROR_ORDER", "0") == "1"
     unmatched: list[str] = []
@@ -360,6 +412,7 @@ def sync_once(dry_run: bool) -> int:
         entries = nav.playlist_entries(pl.get("id") or "")
         matched: list[str] = []
         levels: dict[str, int] = {}
+        unmatched_pl: list[str] = []
         for e in entries:
             guid, level = index.match(e)
             if guid:
@@ -367,12 +420,16 @@ def sync_once(dry_run: bool) -> int:
                     matched.append(guid)
                 levels[level] = levels.get(level, 0) + 1
             else:
-                unmatched.append(
-                    f"{name}\t{e.get('artist','')} - {e.get('title','')}"
-                    f"\t{e.get('path','')}")
+                line = (f"{name}\t{e.get('artist','')} - {e.get('title','')}"
+                        f"\t{e.get('path','')}")
+                unmatched.append(line)
+                unmatched_pl.append(line)
         log(f"[{name}] entries={len(entries)} matched={len(matched)} "
             f"levels={levels} unmatched={len(entries) - sum(levels.values())}")
+        for line in unmatched_pl:
+            log(f"[{name}] unmatched: {line.split(chr(9), 1)[1]}")
         if dry_run:
+            log(f"[{name}] dry-run: skipping writes")
             continue
         if entries and not matched:
             # Safety guard: a scan/account glitch must not wipe the mirror.
@@ -393,9 +450,7 @@ def sync_once(dry_run: bool) -> int:
             fn_by_name[target_name] = guid
             # Checkpoint immediately: a crash after create must not leave an
             # unrecorded mirror that the next run duplicates with a suffix.
-            state["playlists"] = owned
-            state_path.write_text(json.dumps(state, ensure_ascii=False,
-                                             indent=2), encoding="utf-8")
+            save_state(state_path, state, fnos_user, owned)
 
         existing = fn.playlist_track_guids(guid)
         if mirror_order and existing != matched:
@@ -412,11 +467,15 @@ def sync_once(dry_run: bool) -> int:
             if missing:
                 fn.add_tracks(guid, missing)
             log(f"[{name}] added={len(missing)} removed={len(extra)}")
+        after = fn.playlist_track_guids(guid)
+        log(f"[{name}] verify: fnOS playlist now has {len(after)} tracks"
+            f" (expected {len(matched)})")
+        if len(after) != len(matched):
+            log(f"[{name}] WARN: verify mismatch -- writes may not have"
+                " landed; check account/permissions")
 
-    state["playlists"] = owned
     if not dry_run:
-        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2),
-                              encoding="utf-8")
+        save_state(state_path, state, fnos_user, owned)
     unmatched_path = data_dir / "unmatched.txt"
     unmatched_path.write_text("\n".join(unmatched) + ("\n" if unmatched else ""),
                               encoding="utf-8")

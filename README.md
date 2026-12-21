@@ -13,7 +13,7 @@ Navidrome 为准；飞牛里自建的歌单不会被接管，重名时镜像歌�
 Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶ 飞牛音乐
 (getPlaylists/getPlaylist)   三级匹配曲目      (建歌单/加歌/删歌)
                                   │
-                                  ├─ data/state.json    已建镜像歌单登记
+                                  ├─ data/state.json    已建镜像歌单登记（按飞牛账号隔离）
                                   └─ data/unmatched.txt 未匹配清单
 ```
 
@@ -53,8 +53,10 @@ Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶
    `DRY_RUN` 先保持 `"1"`。
 5. 启动项目（界面启动，或终端执行 `docker compose up -d --build`）。
 6. 看容器日志：dry-run 只报告每个歌单的匹配数和未匹配清单，
-   不写飞牛音乐。确认匹配率没问题后，把 `DRY_RUN` 改成 `"0"` 重启容器，
-   正式镜像。之后按 `INTERVAL`（默认 6 小时）自动同步。
+   不写飞牛音乐。确认匹配率没问题后，把 `DRY_RUN` 改成 `"0"` 并**重新创建项目**
+   （只重启容器不应用新环境变量），正式镜像。日志首行会打印
+   `mode: DRY_RUN=...`，每歌单有 created/added/removed/verify 行；
+   只有匹配行没有写入行 = 还在 dry-run。之后按 `INTERVAL`（默认 6 小时）自动同步。
 
 ## 配置
 
