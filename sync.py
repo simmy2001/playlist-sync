@@ -292,6 +292,69 @@ class FnIndex:
         return "", ambiguous
 
 
+def _path_comps(path: str) -> list[str]:
+    return [c for c in re.split(r"[/\\]+", path or "") if c]
+
+
+def _ext_of(path: str) -> str:
+    m = re.search(r"\.([A-Za-z0-9]{2,5})$", path or "")
+    return m.group(1).lower() if m else "(none)"
+
+
+def diagnose_unmatched(fn_tracks: list[dict],
+                       entries: list[dict]) -> list[str]:
+    """Explain unmatched entries: not indexed in fnOS vs path-form mismatch.
+
+    Both libraries share the same files, so for each unmatched Navidrome
+    entry we check whether fnOS knows *anything* from the same album
+    folder, or a file with the same basename. Album folder absent from
+    the fnOS index means those files were never indexed (scan problem;
+    no matching algorithm can fix a missing target). Folder present but
+    the track itself unmatched points at path/tag form differences --
+    compare the printed fnOS path samples with the Navidrome paths.
+    """
+    fn_paths = [((t.get("audioSpec") or {}).get("path") or "")
+                for t in fn_tracks]
+    fn_paths = [p for p in fn_paths if p]
+    fn_dirs: dict[str, int] = {}
+    fn_basenames: set[str] = set()
+    fn_exts: dict[str, int] = {}
+    for p in fn_paths:
+        comps = _path_comps(p)
+        if len(comps) >= 2:
+            key = normalize_loose(comps[-2])
+            fn_dirs[key] = fn_dirs.get(key, 0) + 1
+        if comps:
+            fn_basenames.add(normalize_loose(comps[-1]))
+        fn_exts[_ext_of(p)] = fn_exts.get(_ext_of(p), 0) + 1
+    un_exts: dict[str, int] = {}
+    for e in entries:
+        un_exts[_ext_of(e.get("path") or "")] = \
+            un_exts.get(_ext_of(e.get("path") or ""), 0) + 1
+    lines = [f"diag: fnOS path samples: {fn_paths[:5]}",
+             f"diag: extensions fnOS={dict(sorted(fn_exts.items()))} "
+             f"unmatched={dict(sorted(un_exts.items()))}"]
+    dir_present = 0
+    for e in entries:
+        comps = _path_comps(e.get("path") or "")
+        album_dir = comps[-2] if len(comps) >= 2 else ""
+        same_dir = fn_dirs.get(normalize_loose(album_dir), 0) if album_dir else 0
+        same_base = bool(comps) and \
+            normalize_loose(comps[-1]) in fn_basenames
+        dir_present += 1 if same_dir else 0
+        lines.append(
+            f"diag unmatched: path={e.get('path','')!r} "
+            f"fn_tracks_in_same_album_dir={same_dir} "
+            f"fn_has_same_basename={same_base}")
+    lines.append(
+        f"diag summary: {dir_present}/{len(entries)} unmatched entries "
+        "have their album folder in the fnOS index; folders absent = "
+        "files not indexed (rescan / library scope), folders present = "
+        "path or tag form mismatch (compare path samples above). "
+        "Set DIAGNOSE_UNMATCHED=0 to silence.")
+    return lines
+
+
 # ---------------------------------------------------------------- Navidrome
 class Navidrome:
     def __init__(self, base: str, user: str, password: str):
@@ -528,6 +591,7 @@ def sync_once(dry_run: bool) -> int:
     suffix = env("NAME_SUFFIX", " (navidrome)")
     mirror_order = env("MIRROR_ORDER", "0") == "1"
     unmatched: list[str] = []
+    unmatched_entries: list[dict] = []
 
     for pl in nav_playlists:
         name = pl.get("name") or ""
@@ -548,6 +612,7 @@ def sync_once(dry_run: bool) -> int:
                     line += f"\t{level}"
                 unmatched.append(line)
                 unmatched_pl.append(line)
+                unmatched_entries.append(e)
         log(f"[{name}] entries={len(entries)} matched={len(matched)} "
             f"levels={levels} unmatched={len(unmatched_pl)}")
         for line in unmatched_pl:
@@ -604,6 +669,9 @@ def sync_once(dry_run: bool) -> int:
     unmatched_path.write_text("\n".join(unmatched) + ("\n" if unmatched else ""),
                               encoding="utf-8")
     log(f"unmatched total: {len(unmatched)} (list: {unmatched_path})")
+    if unmatched_entries and env("DIAGNOSE_UNMATCHED", "1") == "1":
+        for line in diagnose_unmatched(tracks, unmatched_entries):
+            log(line)
     return 0
 
 
