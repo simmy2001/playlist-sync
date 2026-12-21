@@ -1,0 +1,41 @@
+services:
+  playlist-sync:
+    # 在线更新二选一：
+    # 1) 本地构建（默认）：更新时 git pull / 重新下载 zip 后执行
+    #    docker compose up -d --build
+    build: .
+    # 2) GHCR 预构建镜像：注释掉上面的 build: .，改用下面一行，
+    #    更新时 docker compose pull && docker compose up -d
+    # image: ghcr.io/simmy2001/playlist-sync:latest
+    container_name: playlist-sync
+    restart: unless-stopped
+    # 同机部署默认用 host.docker.internal 指宿主机，不用填局域网 IP，
+    # 宿主机 IP 变了也不受影响。若 Navidrome / fnOS 不在本机，
+    # 把下面两个 URL 换成它们的实际地址即可，extra_hosts 可保留。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Navidrome（Subsonic API）
+      NAVIDROME_URL: "http://host.docker.internal:4533"
+      NAVIDROME_USER: "your-navidrome-user"
+      NAVIDROME_PASS_FILE: "/keys/navidrome_pass"
+      # 飞牛音乐（fnOS trim.music），fnOS 的 Web 地址（不带 /music 路径）
+      FNOS_URL: "http://host.docker.internal:5666"
+      FNOS_USER: "your-fnos-user"
+      FNOS_PASS_FILE: "/keys/fnos_pass"
+      # 可选：改用浏览器登录态的 music-token 文件，跳过密码登录
+      # FNOS_TOKEN_FILE: "/keys/fnos_token"
+      # 同步间隔（秒），0 = 只跑一次。默认 6 小时。
+      INTERVAL: "21600"
+      # 只同步指定歌单（逗号分隔歌单名），留空 = 全部
+      PLAYLISTS: ""
+      # 1 = 只报告匹配/未匹配，不写入飞牛音乐（首次运行建议先开）
+      DRY_RUN: "1"
+      # 1 = 顺序也镜像（顺序不一致时整单重写）；0 = 只增删不对齐顺序
+      MIRROR_ORDER: "0"
+      # 与飞牛自建歌单重名时镜像歌单的后缀
+      NAME_SUFFIX: " (navidrome)"
+      TZ: "Europe/Berlin"
+    volumes:
+      - ./keys:/keys:ro
+      - ./data:/data

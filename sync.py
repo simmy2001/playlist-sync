@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""playlist-sync: mirror Navidrome playlists into fnOS Music (trim.music).
+
+Zero third-party dependencies (Python 3.10+ standard library only).
+
+Source of truth is Navidrome. Playlists created by this tool are recorded in
+<DATA_DIR>/state.json; a same-named playlist that this tool did not create is
+never taken over -- the mirror is created as "<name> (navidrome)" instead.
+
+fnOS Music API notes (unofficial, reverse-engineered by community projects
+dtapps/fnmusic-sync and javycoder/fnos_music_ext; verify against your fnOS
+version, endpoints are configurable via FNOS_API_BASE):
+  POST /music/api/v1/user/password-login   {username,password,deviceId}
+       + "authx" signature header -> data.token, sent back as
+       Cookie: music-token=<token>
+  GET  /music/api/v1/track/list?page=&size=
+       -> data.list[] {guid,title,duration(ms),artists[{name}],
+                       album{name},audioSpec{path,duration}}
+  GET  /music/api/v1/playlist/list?page=&size=  -> data.list[] {guid,name}
+  POST /music/api/v1/playlist/create       {name,coverId} -> data.guid
+  GET  /music/api/v1/playlist/detail?guid= -> data.trackGUIDs / tracks / list
+  POST /music/api/v1/playlist/add-track    {guid,trackGUIDs[]}
+  POST /music/api/v1/playlist/remove-track {guid,trackGUIDs[]}
+TODO(unverified on a real device): password-login authx constants and the
+exact playlist/detail track field vary between fnOS Music versions; the
+parser below accepts trackGUIDs/tracks/list/trackList, and authx constants
+can be overridden with FNOS_AUTHX_SALT / FNOS_AUTHX_API_KEY. Alternatively
+set FNOS_TOKEN_FILE to a file containing a music-token copied from a logged
+in browser session, which skips password login entirely.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+# Public constants from javycoder/fnos_music_ext (proxy/scan_auth.py).
+# They identify the official web client, not any user. Override via env if
+# a future fnOS Music version rotates them.
+DEFAULT_AUTHX_SALT = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
+DEFAULT_AUTHX_API_KEY = "zIGtkOHwiUEQ4j2lwuM5h7K4a3B3h3oT"
+DEFAULT_COVER_ID = "playlist_1acb445b79d5476aa2c46a58c44d3aee"
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {msg}",
+          flush=True)
+
+
+def env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def read_secret(file_env: str, plain_env: str = "") -> str:
+    """Password from file (preferred); plain env only as a fallback."""
+    path = env(file_env)
+    if path:
+        return Path(path).read_text(encoding="utf-8").strip()
+    return env(plain_env) if plain_env else ""
+
+
+def http_json(method: str, url: str, headers: dict | None = None,
+              body: dict | None = None, timeout: int = 30) -> dict:
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    safe_url = url.split("?", 1)[0]  # never log query (Subsonic token/salt)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        raise RuntimeError(f"HTTP {e.code} {method} {safe_url}: {raw[:300]}") from e
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"non-JSON response {method} {safe_url}: {raw[:300]}") from e
+
+
+# ---------------------------------------------------------------- matching
+def normalize(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"\s+", "", s)
+
+
+def main_title(title: str) -> str:
+    idx = min([i for i in (title.find(c) for c in "([（［【") if i > 0],
+              default=-1)
+    return title[:idx].strip() if idx > 0 else title
+
+
+def path_tail(path: str, parts: int = 3) -> str:
+    """Last `parts` path components, normalized; tolerates mount prefixes."""
+    comps = [c for c in re.split(r"[/\\]+", path or "") if c]
+    return "/".join(normalize(c) for c in comps[-parts:])
+
+
+class FnIndex:
+    """fnOS library index for three-level matching."""
+
+    def __init__(self, tracks: list[dict]):
+        self.by_path: dict[str, str] = {}
+        self.by_artist_title: dict[str, str] = {}
+        self.by_title_duration: dict[str, list[tuple[int, str]]] = {}
+        for t in tracks:
+            guid = t.get("guid") or ""
+            if not guid:
+                continue
+            path = ((t.get("audioSpec") or {}).get("path") or "")
+            if path:
+                for n in (3, 2, 1):
+                    self.by_path.setdefault(f"{n}:{path_tail(path, n)}", guid)
+            artist = ""
+            if t.get("artists"):
+                artist = (t["artists"][0] or {}).get("name") or ""
+            title = t.get("title") or ""
+            if artist and title:
+                self.by_artist_title.setdefault(
+                    f"{normalize(artist)}|{normalize(title)}", guid)
+                self.by_artist_title.setdefault(
+                    f"{normalize(artist)}|{normalize(main_title(title))}", guid)
+            dur_s = int((t.get("duration") or 0) / 1000)  # fnOS: milliseconds
+            if title:
+                self.by_title_duration.setdefault(normalize(title), []).append(
+                    (dur_s, guid))
+                self.by_title_duration.setdefault(
+                    normalize(main_title(title)), []).append((dur_s, guid))
+
+    def match(self, entry: dict) -> tuple[str, str]:
+        """Return (fn_guid, level) or ('', ''). Levels: path/artist/duration."""
+        path = entry.get("path") or ""
+        if path:
+            for n in (3, 2, 1):
+                guid = self.by_path.get(f"{n}:{path_tail(path, n)}")
+                if guid:
+                    return guid, f"path{n}"
+        artist, title = entry.get("artist") or "", entry.get("title") or ""
+        if artist and title:
+            for t in (title, main_title(title)):
+                guid = self.by_artist_title.get(
+                    f"{normalize(artist)}|{normalize(t)}")
+                if guid:
+                    return guid, "artist+title"
+        dur = int(entry.get("duration") or 0)  # Subsonic: seconds
+        if title and dur:
+            for t in (title, main_title(title)):
+                for fn_dur, guid in self.by_title_duration.get(normalize(t), []):
+                    if abs(fn_dur - dur) <= 2:
+                        return guid, "title+duration"
+        return "", ""
+
+
+# ---------------------------------------------------------------- Navidrome
+class Navidrome:
+    def __init__(self, base: str, user: str, password: str):
+        self.base = base.rstrip("/")
+        self.user = user
+        self.password = password
+
+    def _get(self, endpoint: str, **params) -> dict:
+        salt = uuid.uuid4().hex[:12]
+        token = hashlib.md5((self.password + salt).encode()).hexdigest()
+        q = {"u": self.user, "t": token, "s": salt, "v": "1.16.1",
+             "c": "playlist-sync", "f": "json", **params}
+        url = f"{self.base}/rest/{endpoint}.view?" + urllib.parse.urlencode(q)
+        resp = http_json("GET", url)
+        sub = resp.get("subsonic-response") or {}
+        if sub.get("status") != "ok":
+            err = (sub.get("error") or {}).get("message", "unknown error")
+            raise RuntimeError(f"Navidrome {endpoint}: {err}")
+        return sub
+
+    def playlists(self) -> list[dict]:
+        sub = self._get("getPlaylists")
+        return ((sub.get("playlists") or {}).get("playlist") or [])
+
+    def playlist_entries(self, playlist_id: str) -> list[dict]:
+        sub = self._get("getPlaylist", id=playlist_id)
+        return ((sub.get("playlist") or {}).get("entry") or [])
+
+
+# ---------------------------------------------------------------- fnOS Music
+class FnMusic:
+    def __init__(self, base: str, api_base: str = "/music/api/v1"):
+        self.base = base.rstrip("/")
+        self.api = api_base.rstrip("/")
+        self.token = ""
+
+    def _authx(self, path: str, body_str: str) -> str:
+        nonce = str(random.randint(100000, 999999))
+        ts = str(int(time.time() * 1000))
+        body_hash = hashlib.md5(body_str.encode()).hexdigest()
+        raw = "_".join([env("FNOS_AUTHX_SALT", DEFAULT_AUTHX_SALT), path,
+                        nonce, ts, body_hash,
+                        env("FNOS_AUTHX_API_KEY", DEFAULT_AUTHX_API_KEY)])
+        sign = hashlib.md5(raw.encode()).hexdigest()
+        return f"nonce={nonce}&timestamp={ts}&sign={sign}"
+
+    def login(self, user: str, password: str) -> None:
+        token_file = env("FNOS_TOKEN_FILE")
+        if token_file:
+            self.token = Path(token_file).read_text(encoding="utf-8").strip()
+            log("fnOS: using music-token from FNOS_TOKEN_FILE")
+            return
+        path = f"{self.api}/user/password-login"
+        body = {"username": user, "password": password,
+                "deviceId": env("FNOS_DEVICE_ID") or uuid.uuid4().hex}
+        body_str = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        resp = http_json("POST", self.base + path,
+                         headers={"authx": self._authx(path, body_str)},
+                         body=body)
+        if resp.get("code") != 0:
+            raise RuntimeError(f"fnOS login rejected: code={resp.get('code')} "
+                               f"msg={resp.get('msg')}")
+        data = resp.get("data") or {}
+        self.token = data.get("token") or (data.get("user") or {}).get("token") or ""
+        if not self.token:
+            raise RuntimeError("fnOS login: no token in response "
+                               "(TODO: check field name for this fnOS version)")
+        log("fnOS: password login ok")
+
+    def _headers(self) -> dict:
+        return {"Cookie": f"music-token={self.token}"}
+
+    def _get(self, path: str) -> dict:
+        resp = http_json("GET", self.base + path, headers=self._headers())
+        if resp.get("code") != 0:
+            raise RuntimeError(f"fnOS GET {path}: code={resp.get('code')} "
+                               f"msg={resp.get('msg')}")
+        return resp.get("data") or {}
+
+    def _post(self, path: str, body: dict) -> dict:
+        resp = http_json("POST", self.base + path, headers=self._headers(),
+                         body=body)
+        if resp.get("code") != 0:
+            raise RuntimeError(f"fnOS POST {path}: code={resp.get('code')} "
+                               f"msg={resp.get('msg')}")
+        return resp.get("data") or {}
+
+    def all_tracks(self, page_size: int = 200) -> list[dict]:
+        tracks, page = [], 1
+        while True:
+            data = self._get(f"{self.api}/track/list?page={page}&size={page_size}")
+            batch = data.get("list") or []
+            tracks.extend(batch)
+            if len(batch) < page_size:
+                return tracks
+            page += 1
+
+    def playlists(self) -> list[dict]:
+        data = self._get(f"{self.api}/playlist/list?page=1&size=200")
+        return data.get("list") or []
+
+    def create_playlist(self, name: str) -> str:
+        data = self._post(f"{self.api}/playlist/create",
+                          {"name": name,
+                           "coverId": env("FNOS_COVER_ID", DEFAULT_COVER_ID)})
+        guid = data.get("guid") or ""
+        if not guid:
+            raise RuntimeError(f"fnOS create playlist {name!r}: no guid returned")
+        return guid
+
+    def playlist_track_guids(self, guid: str) -> list[str]:
+        data = self._get(f"{self.api}/playlist/detail?guid="
+                         + urllib.parse.quote(guid))
+        guids = [g for g in (data.get("trackGUIDs") or []) if g]
+        if guids:
+            return guids
+        for key in ("tracks", "list", "trackList"):
+            items = data.get(key) or []
+            guids = [(i.get("guid") or "") for i in items if isinstance(i, dict)]
+            guids = [g for g in guids if g]
+            if guids:
+                return guids
+        return []
+
+    def add_tracks(self, guid: str, track_guids: list[str]) -> None:
+        for i in range(0, len(track_guids), 50):
+            self._post(f"{self.api}/playlist/add-track",
+                       {"guid": guid, "trackGUIDs": track_guids[i:i + 50]})
+
+    def remove_tracks(self, guid: str, track_guids: list[str]) -> None:
+        for i in range(0, len(track_guids), 50):
+            self._post(f"{self.api}/playlist/remove-track",
+                       {"guid": guid, "trackGUIDs": track_guids[i:i + 50]})
+
+
+# ---------------------------------------------------------------- sync core
+def sync_once(dry_run: bool) -> int:
+    data_dir = Path(env("DATA_DIR", "/data"))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    state_path = data_dir / "state.json"
+    state = {}
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    owned: dict[str, str] = state.get("playlists", {})  # nav name -> fn guid
+
+    nav = Navidrome(env("NAVIDROME_URL"), env("NAVIDROME_USER"),
+                    read_secret("NAVIDROME_PASS_FILE", "NAVIDROME_PASS"))
+    fn = FnMusic(env("FNOS_URL"), env("FNOS_API_BASE", "/music/api/v1"))
+    fn.login(env("FNOS_USER"), read_secret("FNOS_PASS_FILE", "FNOS_PASS"))
+
+    wanted = [p.strip() for p in env("PLAYLISTS").split(",") if p.strip()]
+    nav_playlists = nav.playlists()
+    if wanted:
+        nav_playlists = [p for p in nav_playlists if p.get("name") in wanted]
+    log(f"Navidrome playlists to sync: {len(nav_playlists)}")
+
+    tracks = fn.all_tracks()
+    log(f"fnOS library tracks indexed: {len(tracks)}")
+    if nav_playlists and not tracks:
+        raise RuntimeError("fnOS library returned 0 tracks; aborting before "
+                           "any write (library not scanned / wrong account?)")
+    index = FnIndex(tracks)
+    fn_by_name = {p.get("name"): p.get("guid") for p in fn.playlists()}
+    suffix = env("NAME_SUFFIX", " (navidrome)")
+    mirror_order = env("MIRROR_ORDER", "0") == "1"
+    unmatched: list[str] = []
+
+    for pl in nav_playlists:
+        name = pl.get("name") or ""
+        entries = nav.playlist_entries(pl.get("id") or "")
+        matched: list[str] = []
+        levels: dict[str, int] = {}
+        for e in entries:
+            guid, level = index.match(e)
+            if guid:
+                if guid not in matched:
+                    matched.append(guid)
+                levels[level] = levels.get(level, 0) + 1
+            else:
+                unmatched.append(
+                    f"{name}\t{e.get('artist','')} - {e.get('title','')}"
+                    f"\t{e.get('path','')}")
+        log(f"[{name}] entries={len(entries)} matched={len(matched)} "
+            f"levels={levels} unmatched={len(entries) - sum(levels.values())}")
+        if dry_run:
+            continue
+        if entries and not matched:
+            # Safety guard: a scan/account glitch must not wipe the mirror.
+            log(f"[{name}] WARN: 0 matched, skipping writes for this playlist")
+            continue
+
+        guid = owned.get(name)
+        if guid and guid not in fn_by_name.values():
+            guid = None  # mirror was deleted on fnOS side; recreate below
+        if not guid:
+            target_name = name if name not in fn_by_name else name + suffix
+            if target_name in fn_by_name and target_name != name:
+                guid = fn_by_name[target_name]
+            else:
+                guid = fn.create_playlist(target_name)
+                log(f"[{name}] created fnOS playlist {target_name!r}")
+            owned[name] = guid
+            fn_by_name[target_name] = guid
+            # Checkpoint immediately: a crash after create must not leave an
+            # unrecorded mirror that the next run duplicates with a suffix.
+            state["playlists"] = owned
+            state_path.write_text(json.dumps(state, ensure_ascii=False,
+                                             indent=2), encoding="utf-8")
+
+        existing = fn.playlist_track_guids(guid)
+        if mirror_order and existing != matched:
+            if existing:
+                fn.remove_tracks(guid, existing)
+            if matched:
+                fn.add_tracks(guid, matched)
+            log(f"[{name}] order mirror: rewrote {len(matched)} tracks")
+        else:
+            extra = [g for g in existing if g not in matched]
+            missing = [g for g in matched if g not in existing]
+            if extra:
+                fn.remove_tracks(guid, extra)
+            if missing:
+                fn.add_tracks(guid, missing)
+            log(f"[{name}] added={len(missing)} removed={len(extra)}")
+
+    state["playlists"] = owned
+    if not dry_run:
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+    unmatched_path = data_dir / "unmatched.txt"
+    unmatched_path.write_text("\n".join(unmatched) + ("\n" if unmatched else ""),
+                              encoding="utf-8")
+    log(f"unmatched total: {len(unmatched)} (list: {unmatched_path})")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dry-run", action="store_true",
+                    help="report matching only, write nothing to fnOS")
+    ap.add_argument("--once", action="store_true",
+                    help="run one sync and exit (ignore INTERVAL)")
+    args = ap.parse_args()
+    dry_run = args.dry_run or env("DRY_RUN", "0") == "1"
+    interval = int(env("INTERVAL", "0") or 0)
+    while True:
+        try:
+            sync_once(dry_run)
+        except Exception as e:  # keep the container alive across transient errors
+            log(f"ERROR: {e}")
+            if args.once or interval <= 0:
+                return 1
+        if args.once or interval <= 0:
+            return 0
+        log(f"sleeping {interval}s")
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
