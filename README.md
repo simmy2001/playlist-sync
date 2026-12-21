@@ -11,19 +11,26 @@ Navidrome 为准；飞牛里自建的歌单不会被接管，重名时镜像歌�
 
 ```
 Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶ 飞牛音乐
-(getPlaylists/getPlaylist)   三级匹配曲目      (建歌单/加歌/删歌)
+(getPlaylists/getPlaylist)   多级匹配曲目      (建歌单/加歌/删歌)
                                   │
                                   ├─ data/state.json    已建镜像歌单登记（按飞牛账号隔离）
                                   └─ data/unmatched.txt 未匹配清单
 ```
 
-曲目匹配三级（两边共用同一音乐库时第一级基本全中）：
+曲目匹配多级（两边共用同一音乐库时第一级基本全中）：
 
 1. 文件路径尾部（容忍挂载前缀不同，如 `/vol1/music/...` vs `/mnt/...`）
 2. 标题 + 艺术家（归一化、主标题截断）
 3. 标题 + 时长（±2 秒）
+4. 宽松标题 + 时长（去标点/空格/大小写、全半角，不看艺术家——
+   合辑在一边标「群星/Various Artists」、另一边是具体歌手时靠这级）
+5. 文件名尾（basename 去扩展名和碟号-曲号前缀，如 `01-04 - 歌名.m4a`）
+6. 宽松标题 + 艺术家包含关系（feat/合唱拆分）
 
-未匹配的歌不静默丢弃，逐行写进 `data/unmatched.txt`。
+后三级不猜：候选多于一首记 `ambiguous` 进未匹配清单，时长差 >2 秒不配。
+日志 `levels={...}` 会标明每首命中的层级。
+
+未匹配的歌不静默丢弃，逐首打进容器日志，也逐行写进 `data/unmatched.txt`。
 
 ## 安装（fnOS）
 

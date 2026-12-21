@@ -3,7 +3,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from sync import FnIndex, main_title, normalize, path_tail
+from sync import (FnIndex, artist_variants, filename_stem, main_title,
+                  normalize, normalize_loose, path_tail)
 
 FN_TRACKS = [
     {"guid": "g1", "title": "晴天", "duration": 269000,
@@ -41,4 +42,63 @@ assert (g, lv) == ("", ""), (g, lv)
 assert normalize(" G.E.M. ") == "g.e.m."
 assert main_title("不将就 (电影片尾曲)") == "不将就"
 assert path_tail("/a/b/c/d.flac", 2) == "c/d.flac"
+
+# --- added levels -----------------------------------------------------------
+assert normalize_loose("Ｌａ-Ｌａ， Love Song!") == "lalalovesong"
+assert filename_stem("群星/完美日剧/01-04 - Swallowtail Butterfly.m4a") == \
+    "swallowtailbutterfly"
+assert filename_stem("/x/[03] 晴天.flac") == "晴天"
+assert "adele" in artist_variants("Adele feat. Someone")
+assert "maxraabe" in artist_variants("Max Raabe")  # x inside a name kept
+
+FN2 = [
+    # compilation: fnOS artist is 群星, Navidrome has the real singer;
+    # title punctuation differs too
+    {"guid": "c1", "title": "La-La-La, Love Song!", "duration": 274000,
+     "artists": [{"name": "群星"}], "album": {"name": "完美日剧"},
+     "audioSpec": {"path": "/fn/xyz/abc123.m4a"}},
+    # filename-tail only: titles/artists unrelated, path basename agrees
+    {"guid": "f1", "title": "まったく違う", "duration": 300000,
+     "artists": [{"name": "群星"}], "album": {"name": "完美日剧"},
+     "audioSpec": {"path": "/fn/other/Swallowtail Butterfly.flac"}},
+    # artist containment: fnOS credits feat., Navidrome only the lead
+    {"guid": "a1", "title": "Some Song (Remix)", "duration": 200000,
+     "artists": [{"name": "Lead Singer feat. Guest"}],
+     "album": {"name": "X"}, "audioSpec": {"path": "/fn/x/1.flac"}},
+    # ambiguous filename: same basename in two folders
+    {"guid": "m1", "title": "甲", "duration": 100000,
+     "artists": [{"name": "群星"}], "album": {"name": "A"},
+     "audioSpec": {"path": "/fn/a/Same Name.mp3"}},
+    {"guid": "m2", "title": "乙", "duration": 100000,
+     "artists": [{"name": "群星"}], "album": {"name": "B"},
+     "audioSpec": {"path": "/fn/b/Same Name.mp3"}},
+]
+idx2 = FnIndex(FN2)
+
+g, lv = idx2.match({"path": "群星/完美日剧/02-03 - La La La Love Song.m4a",
+                    "artist": "久保田利伸", "title": "La La La Love Song",
+                    "duration": 275})
+assert (g, lv) == ("c1", "loose-title+duration"), (g, lv)
+
+g, lv = idx2.match({"path": "群星/完美日剧/01-04 - Swallowtail Butterfly.m4a",
+                    "artist": "Yen Town Band",
+                    "title": "Swallowtail Butterfly ～あいのうた～",
+                    "duration": 301})
+assert (g, lv) == ("f1", "filename-tail"), (g, lv)
+
+g, lv = idx2.match({"path": "", "artist": "Lead Singer",
+                    "title": "Some Song Remix", "duration": 0})
+assert (g, lv) == ("a1", "artist-contains+title"), (g, lv)
+
+# ambiguous: filename hits two tracks -> refuse to guess
+g, lv = idx2.match({"path": "somewhere/01 - Same Name.mp3",
+                    "artist": "?", "title": "?", "duration": 100})
+assert g == "" and lv.startswith("ambiguous:filename-tail"), (g, lv)
+
+# duration guard: filename agrees but duration off by >2s -> no match
+g, lv = idx2.match({"path": "群星/完美日剧/01-04 - Swallowtail Butterfly.m4a",
+                    "artist": "Yen Town Band", "title": "别的歌",
+                    "duration": 400})
+assert (g, lv) == ("", ""), (g, lv)
+
 print("all matching tests passed")

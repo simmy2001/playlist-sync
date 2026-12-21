@@ -115,13 +115,73 @@ def path_tail(path: str, parts: int = 3) -> str:
     return "/".join(normalize(c) for c in comps[-parts:])
 
 
+def normalize_loose(s: str) -> str:
+    """NFKC + casefold, then drop punctuation/symbols/spaces entirely.
+
+    Catches full/half-width, case, and punctuation-only differences
+    (e.g. "La-La-La, Love Song!" vs "La La La Love Song").
+    """
+    s = unicodedata.normalize("NFKC", s or "").casefold()
+    return "".join(c for c in s
+                   if not unicodedata.category(c).startswith(("P", "S", "Z", "C")))
+
+
+def filename_stem(path: str) -> str:
+    """Basename without extension or leading disc/track number prefix.
+
+    "群星/完美日剧/01-04 - Swallowtail Butterfly.m4a" -> loose
+    "swallowtailbutterfly". Also strips "03 ", "1-04.", "[04] " style
+    prefixes (repeatedly, for "01 - 04 - title" layouts).
+    """
+    base = re.split(r"[/\\]+", path or "")[-1]
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", base)
+    for _ in range(3):
+        stripped = re.sub(
+            r"^\s*(?:\[\d{1,3}\]|\d{1,2}\s*[-_.]\s*\d{1,3}|\d{1,3})"
+            r"\s*[-_.\s]\s*", "", stem)
+        if stripped == stem:
+            break
+        stem = stripped
+    return normalize_loose(stem)
+
+
+def artist_variants(artist: str) -> set[str]:
+    """Loose-normalized artist plus split parts (feat/合唱/&/,/、/x)."""
+    parts = re.split(r"(?i)\b(?:feat\.?|ft\.?|featuring|with)\b|\s+x\s+|[&/,、×+]",
+                     artist or "")
+    out = {normalize_loose(artist)}
+    out.update(normalize_loose(p) for p in parts)
+    return {p for p in out if p}
+
+
+def _artists_related(a: str, b: str) -> bool:
+    """True if artist strings share a split part or one contains the other."""
+    va, vb = artist_variants(a), artist_variants(b)
+    if va & vb:
+        return True
+    return any(len(x) >= 2 and len(y) >= 2 and (x in y or y in x)
+               for x in va for y in vb)
+
+
 class FnIndex:
-    """fnOS library index for three-level matching."""
+    """fnOS library index for multi-level matching.
+
+    Levels, in order: path tail, artist+title, title+duration (original
+    three), then loose-title+duration (punctuation-insensitive, artist
+    ignored -- compilation albums tagged 群星/Various Artists on one side),
+    filename-tail (basename minus disc/track prefix), and
+    artist-contains+loose-title (feat/合唱 splits). The added levels never
+    guess: multiple distinct candidates, or a known duration differing by
+    more than 2s, means no match; ambiguity is reported to the caller.
+    """
 
     def __init__(self, tracks: list[dict]):
         self.by_path: dict[str, str] = {}
         self.by_artist_title: dict[str, str] = {}
         self.by_title_duration: dict[str, list[tuple[int, str]]] = {}
+        self.by_loose_title: dict[str, list[tuple[int, str]]] = {}
+        self.by_filename: dict[str, list[tuple[int, str]]] = {}
+        self.by_loose_title_artist: dict[str, list[tuple[str, int, str]]] = {}
         for t in tracks:
             guid = t.get("guid") or ""
             if not guid:
@@ -145,9 +205,37 @@ class FnIndex:
                     (dur_s, guid))
                 self.by_title_duration.setdefault(
                     normalize(main_title(title)), []).append((dur_s, guid))
+                for key in {normalize_loose(title),
+                            normalize_loose(main_title(title))}:
+                    if key and (dur_s, guid) not in self.by_loose_title.get(key, []):
+                        self.by_loose_title.setdefault(key, []).append((dur_s, guid))
+                    if key and artist:
+                        cand = (artist, dur_s, guid)
+                        if cand not in self.by_loose_title_artist.get(key, []):
+                            self.by_loose_title_artist.setdefault(key, []).append(cand)
+            if path:
+                stem = filename_stem(path)
+                if stem and (dur_s, guid) not in self.by_filename.get(stem, []):
+                    self.by_filename.setdefault(stem, []).append((dur_s, guid))
+
+    @staticmethod
+    def _unique(cands: list[tuple[int, str]], dur: int,
+                level: str) -> tuple[str, str] | None:
+        """Resolve added-level candidates: duration guard + no guessing.
+
+        Returns (guid, level), ('', 'ambiguous:<level>:<n>') when several
+        distinct tracks qualify, or None when none qualify.
+        """
+        ok = {guid for fn_dur, guid in cands
+              if not dur or not fn_dur or abs(fn_dur - dur) <= 2}
+        if len(ok) == 1:
+            return ok.pop(), level
+        if len(ok) > 1:
+            return "", f"ambiguous:{level}:{len(ok)}"
+        return None
 
     def match(self, entry: dict) -> tuple[str, str]:
-        """Return (fn_guid, level) or ('', ''). Levels: path/artist/duration."""
+        """Return (fn_guid, level), ('', 'ambiguous:...'), or ('', '')."""
         path = entry.get("path") or ""
         if path:
             for n in (3, 2, 1):
@@ -167,7 +255,41 @@ class FnIndex:
                 for fn_dur, guid in self.by_title_duration.get(normalize(t), []):
                     if abs(fn_dur - dur) <= 2:
                         return guid, "title+duration"
-        return "", ""
+        # Added levels: an ambiguous level does not guess, but a later,
+        # more specific level may still resolve it uniquely.
+        ambiguous = ""
+        # Loose title + duration, artist ignored (compilations).
+        if title and dur:
+            cands: list[tuple[int, str]] = []
+            for t in {normalize_loose(title), normalize_loose(main_title(title))}:
+                cands.extend(self.by_loose_title.get(t, []))
+            hit = self._unique(cands, dur, "loose-title+duration")
+            if hit and hit[0]:
+                return hit
+            ambiguous = ambiguous or (hit[1] if hit else "")
+        # Filename tail (basename minus disc/track prefix).
+        if path:
+            stem = filename_stem(path)
+            if stem:
+                hit = self._unique(self.by_filename.get(stem, []), dur,
+                                   "filename-tail")
+                if hit and hit[0]:
+                    return hit
+                ambiguous = ambiguous or (hit[1] if hit else "")
+        # Loose title + artist containment / feat split.
+        if artist and title:
+            cands = []
+            for t in {normalize_loose(title), normalize_loose(main_title(title))}:
+                cands.extend(
+                    (fn_dur, guid)
+                    for fn_artist, fn_dur, guid
+                    in self.by_loose_title_artist.get(t, [])
+                    if _artists_related(artist, fn_artist))
+            hit = self._unique(cands, dur, "artist-contains+title")
+            if hit and hit[0]:
+                return hit
+            ambiguous = ambiguous or (hit[1] if hit else "")
+        return "", ambiguous
 
 
 # ---------------------------------------------------------------- Navidrome
@@ -422,10 +544,12 @@ def sync_once(dry_run: bool) -> int:
             else:
                 line = (f"{name}\t{e.get('artist','')} - {e.get('title','')}"
                         f"\t{e.get('path','')}")
+                if level.startswith("ambiguous"):
+                    line += f"\t{level}"
                 unmatched.append(line)
                 unmatched_pl.append(line)
         log(f"[{name}] entries={len(entries)} matched={len(matched)} "
-            f"levels={levels} unmatched={len(entries) - sum(levels.values())}")
+            f"levels={levels} unmatched={len(unmatched_pl)}")
         for line in unmatched_pl:
             log(f"[{name}] unmatched: {line.split(chr(9), 1)[1]}")
         if dry_run:
