@@ -68,7 +68,8 @@ Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶
 | `FNOS_USER` | 飞牛账号（歌单建在这个账号下） | 必填 |
 | `FNOS_PASS` | 飞牛密码（界面环境变量填，非空优先） | 空 |
 | `FNOS_PASS_FILE` | 飞牛密码文件路径（环境变量为空时用） | `/keys/fnos_pass` |
-| `FNOS_TOKEN_FILE` | 可选：music-token 文件，设置后跳过密码登录 | 空 |
+| `FNOS_TOKEN` | 可选备选：浏览器 music-token，填了跳过密码登录 | 空 |
+| `FNOS_TOKEN_FILE` | 可选备选：music-token 文件，设置后跳过密码登录 | 空 |
 | `INTERVAL` | 同步间隔秒数，0 = 只跑一次 | `21600` |
 | `PLAYLISTS` | 只同步这些歌单（逗号分隔），空 = 全部 | 空 |
 | `DRY_RUN` | 1 = 只报告不写入 | `0`（compose 里预设 1） |
@@ -97,8 +98,13 @@ Navidrome ──Subsonic API──▶ playlist-sync ──/music/api/v1──▶
   [dtapps/fnmusic-sync](https://github.com/dtapps/fnmusic-sync)、
   [javycoder/fnos_music_ext](https://github.com/javycoder/fnos_music_ext)
   逆向整理），fnOS / 飞牛音乐升级后端点或登录签名可能变化。
-  登录失败时可改用 `FNOS_TOKEN_FILE`（浏览器登录飞牛音乐后，
-  从 Cookie 里取 `music-token` 的值写入文件）。
+- 登录以 `FNOS_USER` / `FNOS_PASS` 密码登录为主：trim.music 要求密码传
+  SHA-256 hex（社区项目 qingjian-music / MusicCopilot 真机实测），
+  代码已自动处理。报 `code=120001 unauthorized` 时先确认填的是
+  **飞牛音乐应用内账号**的密码——飞牛音乐是独立账号体系，应用内密码
+  可能与 NAS 系统密码不同，在飞牛音乐用户设置里确认/重置。
+  密码登录实在不行时备选 `FNOS_TOKEN`：浏览器登录飞牛音乐后，
+  F12 → 应用 → Cookie 里复制 `music-token` 的值填入（过期需重复制）。
 - `playlist/detail` 返回曲目的字段名在不同版本不一致，代码已兼容
   `trackGUIDs` / `tracks` / `list` / `trackList` 四种。
 - add-track 是追加语义：默认只增删、不对齐顺序；

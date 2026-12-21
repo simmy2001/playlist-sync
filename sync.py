@@ -229,8 +229,15 @@ class FnMusic:
                 log("fnOS: using music-token from FNOS_TOKEN_FILE")
                 return
         path = f"{self.api}/user/password-login"
-        body = {"username": user, "password": password,
-                "deviceId": env("FNOS_DEVICE_ID") or uuid.uuid4().hex}
+        # trim.music expects the SHA-256 hex of the password, not plaintext
+        # (verified by community projects qingjian-music / MusicCopilot);
+        # plaintext is rejected with code 120001. Fixed deviceId so repeat
+        # logins overwrite the same session instead of piling up devices.
+        device_id = env("FNOS_DEVICE_ID") or hashlib.sha256(
+            f"playlist-sync:{user}".encode()).hexdigest()[:32]
+        body = {"username": user,
+                "password": hashlib.sha256(password.encode()).hexdigest(),
+                "deviceId": device_id}
         body_str = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         resp = http_json("POST", self.base + path,
                          headers={"authx": self._authx(path, body_str)},
@@ -242,7 +249,9 @@ class FnMusic:
                 "(fnOS account, not Navidrome), or set FNOS_TOKEN to a "
                 "music-token copied from a logged-in browser session")
         data = resp.get("data") or {}
-        self.token = data.get("token") or (data.get("user") or {}).get("token") or ""
+        # Field is userToken on current trim.music; token kept as fallback.
+        self.token = (data.get("userToken") or data.get("token")
+                      or (data.get("user") or {}).get("token") or "")
         if not self.token:
             raise RuntimeError("fnOS login: no token in response "
                                "(TODO: check field name for this fnOS version)")
