@@ -147,7 +147,7 @@ def filename_stem(path: str) -> str:
 
 def artist_variants(artist: str) -> set[str]:
     """Loose-normalized artist plus split parts (feat/合唱/&/,/、/x)."""
-    parts = re.split(r"(?i)\b(?:feat\.?|ft\.?|featuring|with)\b|\s+x\s+|[&/,、×+]",
+    parts = re.split(r"(?i)\b(?:feat\.?|ft\.?|featuring|with)\b|\s+x\s+|[&/,、×+;；]",
                      artist or "")
     out = {normalize_loose(artist)}
     out.update(normalize_loose(p) for p in parts)
@@ -182,6 +182,7 @@ class FnIndex:
         self.by_loose_title: dict[str, list[tuple[int, str]]] = {}
         self.by_filename: dict[str, list[tuple[int, str]]] = {}
         self.by_loose_title_artist: dict[str, list[tuple[str, int, str]]] = {}
+        self.by_tradsimp_title: dict[str, list[tuple[str, int, str]]] = {}
         for t in tracks:
             guid = t.get("guid") or ""
             if not guid:
@@ -191,8 +192,11 @@ class FnIndex:
                 for n in (3, 2, 1):
                     self.by_path.setdefault(f"{n}:{path_tail(path, n)}", guid)
             artist = ""
+            artist_all = ""
             if t.get("artists"):
                 artist = (t["artists"][0] or {}).get("name") or ""
+                artist_all = ";".join((a or {}).get("name") or ""
+                                       for a in t["artists"])
             title = t.get("title") or ""
             if artist and title:
                 self.by_artist_title.setdefault(
@@ -210,9 +214,13 @@ class FnIndex:
                     if key and (dur_s, guid) not in self.by_loose_title.get(key, []):
                         self.by_loose_title.setdefault(key, []).append((dur_s, guid))
                     if key and artist:
-                        cand = (artist, dur_s, guid)
+                        cand = (artist_all, dur_s, guid)
                         if cand not in self.by_loose_title_artist.get(key, []):
                             self.by_loose_title_artist.setdefault(key, []).append(cand)
+                for key in repair_title_keys(title) | repair_title_keys(main_title(title)):
+                    cand = (artist_all, dur_s, guid)
+                    if cand not in self.by_tradsimp_title.get(key, []):
+                        self.by_tradsimp_title.setdefault(key, []).append(cand)
             if path:
                 stem = filename_stem(path)
                 if stem and (dur_s, guid) not in self.by_filename.get(stem, []):
@@ -267,6 +275,25 @@ class FnIndex:
             if hit and hit[0]:
                 return hit
             ambiguous = ambiguous or (hit[1] if hit else "")
+        # Trad/simp + 的-drop + trailing-s title keys + duration.
+        # Artist-related candidates win (first of multi-artist counts);
+        # if none related (compilation 群星 vs singer), unique overall
+        # candidate still matches. Multiple = ambiguous, never guess.
+        if title and dur:
+            seen: dict[str, tuple[str, int]] = {}
+            for t in (title, main_title(title)):
+                for key in repair_title_keys(t):
+                    for fn_artist, fn_dur, guid in self.by_tradsimp_title.get(key, []):
+                        seen[guid] = (fn_artist, fn_dur)
+            if seen:
+                related = [(d, g) for g, (a, d) in seen.items()
+                           if artist and _artists_related(
+                               to_simplified(artist), to_simplified(a))]
+                pool = related or [(d, g) for g, (a, d) in seen.items()]
+                hit = self._unique(pool, dur, "tradsimp-title+duration")
+                if hit and hit[0]:
+                    return hit
+                ambiguous = ambiguous or (hit[1] if hit else "")
         # Filename tail (basename minus disc/track prefix).
         if path:
             stem = filename_stem(path)
@@ -367,7 +394,7 @@ def diagnose_unmatched(fn_tracks: list[dict],
 # only needs to make the two title forms compare equal, not to convert
 # text correctly in general.
 _TRAD_SIMP = {p[0]: p[1] for p in (
-    "難难 以以 抗抗 拒拒 顏颜 愛爱 戀恋 夢梦 這这 裡里 們们 個个 為为 麼么 時时 還还 過过 進进 遠远 運运 邊边 達达 選选 適适 "
+    "劍剑 嗎吗 當当 灑洒 妳你 麼么 難难 以以 抗抗 拒拒 顏颜 愛爱 戀恋 夢梦 這这 裡里 們们 個个 為为 麼么 時时 還还 過过 進进 遠远 運运 邊边 達达 選选 適适 "
     "遺遗 鄰邻 釋释 鑑鉴 針针 釘钉 錢钱 鐵铁 銀银 銅铜 銘铭 鋒锋 錄录 鏡镜 鐘钟 長长 門门 開开 關关 閉闭 間间 聞闻 閱阅 閣阁 "
     "闊阔 闖闯 劉刘 華华 張张 傑杰 倫伦 鄧邓 麗丽 君君 鳳凤 飛飞 龍龙 馬马 鳥鸟 魚鱼 風风 雲云 電电 閃闪 霧雾 靈灵 靜静 樂乐 "
     "歡欢 悲悲 傷伤 淚泪 痛痛 離离 別别 相相 思思 念念 忘忘 記记 憶忆 懷怀 舊旧 新新 歲岁 年年 語语 國国 際际 萬万 億亿 雙双 "

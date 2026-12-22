@@ -101,4 +101,40 @@ g, lv = idx2.match({"path": "群星/完美日剧/01-04 - Swallowtail Butterfly.m
                     "duration": 400})
 assert (g, lv) == ("", ""), (g, lv)
 
+# --- trad/simp + trailing-s level -------------------------------------------
+FN3 = [
+    {"guid": "t1", "title": "难以抗拒你容颜", "duration": 235000,
+     "artists": [{"name": "张信哲"}], "audioSpec": {"path": "/fn/a/b.mp3"}},
+    {"guid": "t2", "title": "Cayman Islands", "duration": 183000,
+     "artists": [{"name": "Kings Of Convenience"}],
+     "audioSpec": {"path": "/fn/c/d.m4a"}},
+    {"guid": "t3", "title": "Right Thurr", "duration": 220000,
+     "artists": [{"name": "Chingy"}], "audioSpec": {"path": "/fn/e/f.mp3"}},
+    {"guid": "t4", "title": "华夏", "duration": 200000,
+     "artists": [{"name": "群星"}], "audioSpec": {"path": "/fn/g/h.mp3"}},
+    {"guid": "t5", "title": "华夏", "duration": 200000,
+     "artists": [{"name": "别人"}], "audioSpec": {"path": "/fn/i/j.mp3"}},
+]
+idx3 = FnIndex(FN3)
+# trad title + 的-drop vs simplified fn title
+g, lv = idx3.match({"path": "", "artist": "张信哲",
+                    "title": "難以抗拒你的容顏", "duration": 235})
+assert (g, lv) == ("t1", "tradsimp-title+duration"), (g, lv)
+# singular vs plural
+g, lv = idx3.match({"path": "", "artist": "Kings Of Convenience",
+                    "title": "Cayman Island", "duration": 183})
+assert (g, lv) == ("t2", "tradsimp-title+duration"), (g, lv)
+# multi-artist entry, first artist matches fn
+g, lv = idx3.match({"path": "", "artist": "Chingy;Jermaine Dupri;Trina",
+                    "title": "Right Thurr", "duration": 220})
+assert g == "t3", (g, lv)
+# trad title, compilation artist, two candidates -> ambiguous, no guess
+g, lv = idx3.match({"path": "", "artist": "GAI", "title": "華夏",
+                    "duration": 200})
+assert g == "" and "ambiguous" in lv, (g, lv)
+# duration guard on trad/simp level
+g, lv = idx3.match({"path": "", "artist": "张信哲",
+                    "title": "難以抗拒你的容顏", "duration": 300})
+assert g == "", (g, lv)
+
 print("all matching tests passed")
