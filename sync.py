@@ -355,6 +355,171 @@ def diagnose_unmatched(fn_tracks: list[dict],
     return lines
 
 
+# ------------------------------------------------- playlist entry repair
+# Library reorganised by a tag tool (music-tag-web): files moved/renamed,
+# Navidrome scanned the new location as a NEW track, but playlists still
+# point at the old (missing-file) entry. fnOS indexes the new title, so
+# those entries never match. Repair swaps a playlist entry for the unique
+# library track with the same song under its new title form.
+#
+# Traditional -> simplified for the characters common in song titles /
+# artist names. Deliberately a small built-in table (no dependency); it
+# only needs to make the two title forms compare equal, not to convert
+# text correctly in general.
+_TRAD_SIMP = {p[0]: p[1] for p in (
+    "難难 以以 抗抗 拒拒 顏颜 愛爱 戀恋 夢梦 這这 裡里 們们 個个 為为 麼么 時时 還还 過过 進进 遠远 運运 邊边 達达 選选 適适 "
+    "遺遗 鄰邻 釋释 鑑鉴 針针 釘钉 錢钱 鐵铁 銀银 銅铜 銘铭 鋒锋 錄录 鏡镜 鐘钟 長长 門门 開开 關关 閉闭 間间 聞闻 閱阅 閣阁 "
+    "闊阔 闖闯 劉刘 華华 張张 傑杰 倫伦 鄧邓 麗丽 君君 鳳凤 飛飞 龍龙 馬马 鳥鸟 魚鱼 風风 雲云 電电 閃闪 霧雾 靈灵 靜静 樂乐 "
+    "歡欢 悲悲 傷伤 淚泪 痛痛 離离 別别 相相 思思 念念 忘忘 記记 憶忆 懷怀 舊旧 新新 歲岁 年年 語语 國国 際际 萬万 億亿 雙双 "
+    "對对 錯错 誰谁 說说 話话 詩诗 歌歌 聲声 聽听 見见 觀观 視视 覺觉 觸触 響响 應应 該该 讓让 給给 帶带 來来 去去 回回 歸归 "
+    "退退 翔翔 舞舞 跳跳 躍跃 奔奔 跑跑 走走 路路 橋桥 樓楼 臺台 灣湾 島岛 海海 洋洋 湖湖 河河 江江 山山 川川 林林 森森 葉叶 "
+    "花花 草草 蘭兰 菊菊 梅梅 竹竹 松松 柏柏 櫻樱 桃桃 李李 杏杏 梨梨 蘋苹 果果 紅红 綠绿 藍蓝 黃黄 白白 黑黑 紫紫 粉粉 金金 "
+    "玉玉 珍珍 珠珠 寶宝 貝贝 財财 富富 貴贵 賤贱 貧贫 窮穷 榮荣 辱辱 興兴 衰衰 盛盛 敗败 勝胜 負负 輸输 贏赢 戰战 爭争 和和 "
+    "平平 安安 寧宁 穩稳 亂乱 動动 搖摇 擺摆 飄飘 揚扬 塵尘 土土 沙沙 石石 岩岩 峰峰 嶺岭 谷谷 洞洞 泉泉 瀑瀑 布布 溪溪 流流 "
+    "浪浪 潮潮 汐汐 港港 岸岸 限限 無无 盡尽 頭头 尾尾 始始 終终 初初 末末 前前 後后 左左 右右 上上 下下 內内 外外 中中 旁旁 "
+    "側侧 面面 背背 心心 魂魂 魄魄 幻幻 影影 像像 畫画 圖图 書书 寫写 讀读 講讲 論论 談谈 議议 謀谋 謝谢 請请 許许 諾诺 誓誓 "
+    "願愿 望望 希希 盼盼 等等 待待 守守 護护 衛卫 保保 障障 險险 危危 易易 簡简 單单 複复 雜杂 純纯 淨净 潔洁 污污 濁浊 清清 "
+    "涼凉 熱热 暖暖 冷冷 寒寒 暑暑 濕湿 乾干 燥燥 潤润 澤泽 光光 輝辉 煌煌 燦灿 爛烂 明明 亮亮 暗暗 陰阴 晴晴 雨雨 雪雪 霜霜 "
+    "露露 霾霾 雷雷 氣气 壓压 溫温 度度 測测 量量 計计 算算 數数 學学 習习 練练 慣惯 常常 經经 歷历 史史 傳传 統统 續续 斷断 "
+    "連连 結结 繫系 綁绑 束束 縛缚 解解 放放 自自 由由 獨独 立立 專专 業业 職职 務务 勞劳 工工 作作 產产 商商 貿贸 濟济 政政 "
+    "府府 官官 員员 民民 眾众 群群 團团 體体 組组 織织 機机 構构 位位 部部 局局 處处 所所 院院 校校 園园 區区 域域 境境 界界 "
+    "線线 條条 款款 規规 則则 法法 律律 制制 策策 方方 案案 劃划 略略 術术 技技 藝艺 文文 化化 教教 育育 科科 研研 究究 發发 "
+    "創创 設设 製制 造造 生生 銷销 售售 購购 買买 賣卖 價价 值值 費费 用用 成成 本本 利利 損损 失失 盈盈 虧亏 賺赚 賠赔 債债 "
+    "貸贷 儲储 蓄蓄 存存 取取 匯汇 兌兑 率率 幣币 種种 類类 型型 式式 樣样 品品 質质 檢检 驗验 試试 實实 證证 確确 認认 識识 "
+    "分分 納纳 總总 報报 告告 演演 介介 紹绍 推推 薦荐 擇择 決决 定定 判判 評评 估估 意意 義义 目目 的的 標标 準准 原原 理理 "
+    "踐践 訓训 啟启 示示 感感 想想 象象 徵征 兆兆 預预 警警 提提 醒醒 注注 事事 項项 點点 鍵键 重重 要要 緊紧 急急 迫迫 切切 "
+    "必必 須须 需需 喜喜 慕慕 親亲 密密 疏疏 漠漠 情情 冰冰 爽爽 快快 幸幸 福福 美美 滿满 圓圆 缺缺 陷陷 憾憾 悔悔 愧愧 疚疚 "
+    "羞羞 恥耻 譽誉 驕骄 傲傲 謙谦 虛虚 誠诚 信信 任任 忠忠 孝孝 順顺 仁仁 禮礼 智智 勇勇 敢敢 堅坚 強强 毅毅 力力 耐耐 恆恒 "
+    "追追 求求 奮奋 鬥斗 努努 拚拚 搏搏 功功 挫挫 折折 困困 挑挑 會会 遇遇 命命 緣缘 禍祸 吉吉 凶凶 祥祥 瑞瑞 慶庆 賀贺 節节 "
+    "日日 假假 期期 休休 息息 旅旅 遊游 娛娱 戲戏 玩玩 耍耍 笑笑 哭哭 泣泣 水水 汗汗 血血 肉肉 骨骨 皮皮 膚肤 髮发 毛毛 眼眼 "
+    "睛睛 眉眉 鼻鼻 子子 嘴嘴 巴巴 牙牙 齒齿 舌舌 喉喉 嚨咙 脖脖 肩肩 膀膀 手手 臂臂 指指 甲甲 腿腿 腳脚 趾趾 臟脏 肝肝 肺肺 "
+    "腎肾 胃胃 腸肠 腦脑 神神 管管 肌肌 骼骼 韌韧 軟软 髓髓 液液 細细 胞胞 器器 系系 能能 效效 反反 刺刺 激激 知知 維维 言言 "
+    "字字 符符 號号 句句 段段 落落 篇篇 章章 頁页 行行 列列 表表 格格 形形 狀状 色色 音音 曲曲 旋旋 奏奏 伴伴 唱唱 蹈蹈 劇剧 "
+    "紙纸 誌志 籍籍 獻献 資资 料料 檔档 筆笔 件件 郵邮 包包 裹裹 遞递 物物 交交 通通 車车 輛辆 船船 舶舶 火火 地地 公公 出出 "
+    "租租 摩摩 托托 駕驾 駛驶 乘乘 客客 貨货 票票 照照 簽签 身身 份份 執执 可可 合合 同同 協协 約约 例例 辦办 範范 程程 步步 "
+    "驟骤 環环 階阶 益益 特特 優优 勢势 劣劣 威威 脅胁 問问 題题 礙碍 瓶瓶 頸颈 突突 破破 改改 革革 變变 展展 升升 增增 擴扩 "
+    "大大 縮缩 小小 減减 少少 加加 高高 降降 低低 持持 波波 起起 伏伏 漲涨 跌跌 "
+).split()}
+
+
+def to_simplified(s: str) -> str:
+    return "".join(_TRAD_SIMP.get(c, c) for c in (s or ""))
+
+
+def repair_title_keys(title: str) -> set[str]:
+    """Title comparison keys tolerating trad/simp, 的-drop, trailing -s.
+
+    "難以抗拒你的容顏" and "难以抗拒你容颜" share a key; so do
+    "Cayman Island" / "Cayman Islands".
+    """
+    base = normalize_loose(to_simplified(title))
+    keys = {base, base.replace("的", "")}
+    for k in list(keys):
+        if k.endswith("s") and len(k) > 3:
+            keys.add(k[:-1])
+    return {k for k in keys if k}
+
+
+def _repair_candidates(entry: dict, library: list[dict]) -> list[dict]:
+    keys = repair_title_keys(entry.get("title") or "")
+    if not keys:
+        return []
+    dur = int(entry.get("duration") or 0)
+    out = []
+    for cand in library:
+        if cand.get("id") == entry.get("id"):
+            continue
+        if not (keys & repair_title_keys(cand.get("title") or "")):
+            continue
+        if not _artists_related(to_simplified(entry.get("artist") or ""),
+                                to_simplified(cand.get("artist") or "")):
+            continue
+        cand_dur = int(cand.get("duration") or 0)
+        if dur and cand_dur and abs(cand_dur - dur) > 2:
+            continue
+        out.append(cand)
+    return out
+
+
+def plan_playlist_repair(entries: list[dict],
+                         library: list[dict]) -> tuple[list[str], list[str]]:
+    """Return (new song id list in original order, report lines).
+
+    Only entries with exactly one candidate are swapped, in place, so
+    order and duplicates are preserved. Ambiguous / no-candidate entries
+    stay as they are and are only reported.
+    """
+    new_ids: list[str] = []
+    reports: list[str] = []
+    library_ids = {s.get("id") for s in library}
+    for pos, e in enumerate(entries):
+        cands = _repair_candidates(e, library)
+        label = f"{e.get('artist','')} - {e.get('title','')}"
+        if len(cands) == 1:
+            c = cands[0]
+            new_ids.append(c.get("id") or "")
+            reports.append(
+                f"repair[{pos}] {label!r} -> "
+                f"{c.get('artist','')} - {c.get('title','')!r} "
+                f"({c.get('path','')})")
+        elif len(cands) > 1:
+            new_ids.append(e.get("id") or "")
+            reports.append(
+                f"repair[{pos}] ambiguous:{len(cands)} {label!r} "
+                f"candidates={[c.get('title','') for c in cands]}")
+        elif e.get("id") in library_ids:
+            # Healthy entry, no duplicate version: nothing to repair.
+            new_ids.append(e.get("id") or "")
+            reports.append(f"repair[{pos}] ok {label!r}")
+        else:
+            new_ids.append(e.get("id") or "")
+            reports.append(f"repair[{pos}] none {label!r}")
+    return new_ids, reports
+
+
+def repair_playlists(nav: "Navidrome", mode: str) -> None:
+    """mode: 'dry' report only, '1' execute. Runs before normal sync."""
+    library = nav.all_songs()
+    log(f"repair: Navidrome library songs indexed: {len(library)}")
+    if not library:
+        log("repair: WARN library empty, skipping (scan/account problem?)")
+        return
+    total_swap = total_amb = total_none = 0
+    for pl in nav.playlists():
+        name = pl.get("name") or ""
+        if pl.get("readonly"):
+            log(f"repair [{name}] readonly (smart playlist?), skipping")
+            continue
+        entries = nav.playlist_entries(pl.get("id") or "")
+        new_ids, reports = plan_playlist_repair(entries, library)
+        swaps = sum(1 for r in reports if " -> " in r)
+        amb = sum(1 for r in reports if " ambiguous:" in r)
+        none = sum(1 for r in reports if " none " in r)
+        total_swap += swaps
+        total_amb += amb
+        total_none += none
+        log(f"repair [{name}] entries={len(entries)} swap={swaps} "
+            f"ambiguous={amb} none={none} ok={len(entries)-swaps-amb-none}")
+        for r in reports:
+            if " ok " not in r:  # only actionable lines, keep log short
+                log(f"repair [{name}] {r}")
+        if mode != "1" or not swaps:
+            continue
+        # createPlaylist with playlistId replaces all songs in order
+        # (Navidrome Subsonic docs); updatePlaylist add/remove cannot
+        # keep the replaced song at its original position.
+        nav.replace_playlist_songs(pl.get("id") or "", new_ids)
+        after = [e.get("id") or ""
+                 for e in nav.playlist_entries(pl.get("id") or "")]
+        log(f"repair [{name}] verify: order preserved={after == new_ids} "
+            f"songs={len(after)} (expected {len(new_ids)})")
+        if after != new_ids:
+            log(f"repair [{name}] WARN verify mismatch after replace")
+    log(f"repair summary: swap={total_swap} ambiguous={total_amb} "
+        f"none={total_none} mode={mode}"
+        + (" (dry: nothing written)" if mode == "dry" else ""))
+
+
 # ---------------------------------------------------------------- Navidrome
 class Navidrome:
     def __init__(self, base: str, user: str, password: str):
@@ -367,7 +532,8 @@ class Navidrome:
         token = hashlib.md5((self.password + salt).encode()).hexdigest()
         q = {"u": self.user, "t": token, "s": salt, "v": "1.16.1",
              "c": "playlist-sync", "f": "json", **params}
-        url = f"{self.base}/rest/{endpoint}.view?" + urllib.parse.urlencode(q)
+        url = (f"{self.base}/rest/{endpoint}.view?"
+               + urllib.parse.urlencode(q, doseq=True))
         resp = http_json("GET", url)
         sub = resp.get("subsonic-response") or {}
         if sub.get("status") != "ok":
@@ -382,6 +548,25 @@ class Navidrome:
     def playlist_entries(self, playlist_id: str) -> list[dict]:
         sub = self._get("getPlaylist", id=playlist_id)
         return ((sub.get("playlist") or {}).get("entry") or [])
+
+    def all_songs(self, page_size: int = 500) -> list[dict]:
+        """Whole library via search3 empty query (missing-file tracks are
+        not returned, which is exactly the repair candidate pool)."""
+        songs, offset = [], 0
+        while True:
+            sub = self._get("search3", query="", songCount=page_size,
+                            songOffset=offset, albumCount=0, artistCount=0)
+            batch = ((sub.get("searchResult3") or {}).get("song") or [])
+            songs.extend(batch)
+            if len(batch) < page_size:
+                return songs
+            offset += page_size
+
+    def replace_playlist_songs(self, playlist_id: str,
+                               song_ids: list[str]) -> None:
+        # Navidrome: createPlaylist with playlistId replaces all songs
+        # and ignores name; order of songId params is the playlist order.
+        self._get("createPlaylist", playlistId=playlist_id, songId=song_ids)
 
 
 # ---------------------------------------------------------------- fnOS Music
@@ -567,6 +752,12 @@ def sync_once(dry_run: bool) -> int:
         f" fnos_user={fnos_user!r}")
     nav = Navidrome(env("NAVIDROME_URL"), env("NAVIDROME_USER"),
                     read_secret("NAVIDROME_PASS_FILE", "NAVIDROME_PASS"))
+    repair_mode = env("REPAIR_PLAYLISTS", "0").lower()
+    if repair_mode in ("dry", "1"):
+        repair_playlists(nav, repair_mode)
+    elif repair_mode not in ("0", "off", ""):
+        log(f"repair: WARN unknown REPAIR_PLAYLISTS={repair_mode!r}, "
+            "expected 0/dry/1; skipping")
     fn = FnMusic(env("FNOS_URL"), env("FNOS_API_BASE", "/music/api/v1"))
     fn.login(fnos_user, read_secret("FNOS_PASS_FILE", "FNOS_PASS"))
 
